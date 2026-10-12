@@ -1,4 +1,4 @@
-import { test, before, after } from "node:test";
+﻿import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { db, client } from "@/db";
@@ -72,7 +72,9 @@ test("accepting an invite adds a membership", async () => {
   // Upgrade first so there's a free seat for the invite.
   await applySubscriptionState(orgId, { plan: "pro", status: "active" });
   const upgraded = await ctxFor(ownerId, "owner");
-  const { invite } = await inviteMember(upgraded, "bob2@acme.co", "member");
+  const [bob] = await db.select({ email: users.email }).from(users).where(eq(users.id, bobId));
+  assert.ok(bob, "Bob must exist in the test database");
+  const { invite } = await inviteMember(upgraded, bob.email, "member");
 
   await acceptInvite(bobId, invite.token);
   const members = await listMembers(upgraded);
@@ -83,5 +85,7 @@ test("upgrading the plan lifts the project limit", async () => {
   const ctx = await ctxFor(ownerId, "owner"); // now pro: max 50
   await createProject(ctx, "P4");
   await createProject(ctx, "P5");
-  // no throw — the earlier free-plan limit no longer applies
+  // no throw â€” the earlier free-plan limit no longer applies
 });
+
+

@@ -1,3 +1,4 @@
+
 "use server";
 
 import { redirect } from "next/navigation";
@@ -17,45 +18,117 @@ import type { FormState } from "./auth";
 
 export type InviteState = { error?: string; url?: string } | undefined;
 
-export async function invite(_prev: InviteState, formData: FormData): Promise<InviteState> {
+function parseInviteRole(value: FormDataEntryValue | null): Role {
+  if (value !== "member" && value !== "admin") {
+    throw new Error("Invalid invitation role");
+  }
+
+  return value;
+}
+
+function parseMemberRole(value: FormDataEntryValue | null): Role {
+  if (value !== "member" && value !== "admin" && value !== "owner") {
+    throw new Error("Invalid member role");
+  }
+
+  return value;
+}
+
+function getString(formData: FormData, key: string): string {
+  const value = formData.get(key);
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function inviteErrorMessage(error: unknown): string {
+  if (
+    error instanceof PlanLimitError ||
+    error instanceof ForbiddenError ||
+    error instanceof InviteError
+  ) {
+    return error.message;
+  }
+
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  return "Unable to create the invitation. Please try again.";
+}
+
+export async function invite(
+  _prev: InviteState,
+  formData: FormData,
+): Promise<InviteState> {
   const ctx = await requireContext();
+
   try {
-    const { url } = await inviteMember(
-      ctx,
-      String(formData.get("email") ?? ""),
-      (String(formData.get("role") ?? "member")) as Role,
-    );
+    const email = getString(formData, "email");
+    const role = parseInviteRole(formData.get("role"));
+
+    const { url } = await inviteMember(ctx, email, role);
+
     revalidatePath("/dashboard/members");
     return { url };
-  } catch (e) {
-    if (e instanceof PlanLimitError || e instanceof ForbiddenError || e instanceof Error) {
-      return { error: e.message };
-    }
-    throw e;
+  } catch (error) {
+    return { error: inviteErrorMessage(error) };
   }
 }
 
 export async function kickMember(formData: FormData): Promise<void> {
   const ctx = await requireContext();
-  await removeMember(ctx, String(formData.get("userId") ?? ""));
+  const userId = getString(formData, "userId");
+
+  if (!userId) {
+    throw new Error("Member ID is required");
+  }
+
+  await removeMember(ctx, userId);
   revalidatePath("/dashboard/members");
 }
 
 export async function setRole(formData: FormData): Promise<void> {
   const ctx = await requireContext();
-  await changeRole(ctx, String(formData.get("userId") ?? ""), String(formData.get("role") ?? "member") as Role);
+  const userId = getString(formData, "userId");
+  const role = parseMemberRole(formData.get("role"));
+
+  if (!userId) {
+    throw new Error("Member ID is required");
+  }
+
+  await changeRole(ctx, userId, role);
   revalidatePath("/dashboard/members");
 }
 
-export async function accept(_prev: FormState, formData: FormData): Promise<FormState> {
+export async function accept(
+  _prev: FormState,
+  formData: FormData,
+): Promise<FormState> {
+  const token = getString(formData, "token");
+
+  if (!token || token.length > 512) {
+    return { error: "Invalid invitation link." };
+  }
+
   const user = await getCurrentUser();
-  const token = String(formData.get("token") ?? "");
-  if (!user) redirect(`/login?next=${encodeURIComponent(`/invite/${token}`)}`);
+
+  if (!user) {
+    redirect(`/login?next=${encodeURIComponent(`/invite/${token}`)}`);
+  }
+
   try {
     await acceptInvite(user.id, token);
-  } catch (e) {
-    if (e instanceof InviteError) return { error: e.message };
-    throw e;
+  } catch (error) {
+    if (error instanceof InviteError) {
+      return { error: error.message };
+    }
+
+    // Avoid exposing database errors or internal implementation details.
+    return {
+      error: "Unable to accept this invitation. Please try again.",
+    };
   }
+
+  revalidatePath("/dashboard");
+  revalidatePath("/dashboard/members");
   redirect("/dashboard");
 }
