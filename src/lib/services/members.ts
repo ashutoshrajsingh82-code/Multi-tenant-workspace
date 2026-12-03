@@ -1,5 +1,5 @@
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { withOrg } from "@/db/rls";
@@ -16,6 +16,7 @@ import { planFor, withinLimit } from "../plans";
 import { PlanLimitError } from "./projects";
 import type { AppContext } from "../context";
 import { createAuditLog } from "./audit";
+import { safeErrorDetails } from "../server-diagnostics";
 
 const APP_URL = process.env.APP_URL ?? "http://localhost:3000";
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -489,6 +490,7 @@ export async function changeRole(
 export async function createOrganization(
   userId: string,
   name: string,
+  requestId: string = randomUUID(),
 ): Promise<string> {
   const trimmed = name.trim();
 
@@ -509,32 +511,57 @@ export async function createOrganization(
 
   const slug = `${slugBase}-${randomBytes(4).toString("hex")}`;
 
-  return db.transaction(async (tx) => {
-    const [org] = await tx
-      .insert(organizations)
-      .values({ name: trimmed, slug })
-      .returning({ id: organizations.id });
+  let stage = "organization_insert";
+  try {
+    const orgId = await db.transaction(async (tx) => {
+      const [org] = await tx
+        .insert(organizations)
+        .values({ name: trimmed, slug })
+        .returning({ id: organizations.id });
 
-    await tx.insert(memberships).values({
-      orgId: org.id,
-      userId,
-      role: "owner",
+      stage = "owner_membership_insert";
+      await tx.insert(memberships).values({
+        orgId: org.id,
+        userId,
+        role: "owner",
+      });
+
+      // RLS-protected subscription creation and audit writes use this same
+      // transaction and context so any failure rolls back the new organization.
+      stage = "rls_context_initialize";
+      await tx.execute(
+        sql`SELECT set_config('app.current_org', ${org.id}, true)`,
+      );
+
+      stage = "subscription_insert";
+      await tx.insert(subscriptions).values({
+        orgId: org.id,
+        plan: "free",
+        status: "active",
+      });
+
+      stage = "organization_audit_insert";
+      await createAuditLog(tx, { organizationId: org.id, actorUserId: userId, action: "organization.created", resourceType: "organization", resourceId: org.id, metadata: { name: trimmed } });
+      stage = "subscription_audit_insert";
+      await createAuditLog(tx, { organizationId: org.id, actorUserId: userId, action: "subscription.created", resourceType: "subscription", resourceId: org.id, metadata: { toPlan: "free", status: "active" } });
+
+      stage = "transaction_commit";
+      return org.id;
     });
 
-    // RLS-protected subscription creation must use the same transaction.
-    await tx.execute(
-      sql`SELECT set_config('app.current_org', ${org.id}, true)`,
-    );
-
-    await tx.insert(subscriptions).values({
-      orgId: org.id,
-      plan: "free",
-      status: "active",
+    console.info("organization.create.transaction", {
+      requestId,
+      stage: "transaction_commit",
+      transactionOutcome: "committed",
     });
-
-    await createAuditLog(tx, { organizationId: org.id, actorUserId: userId, action: "organization.created", resourceType: "organization", resourceId: org.id, metadata: { name: trimmed } });
-    await createAuditLog(tx, { organizationId: org.id, actorUserId: userId, action: "subscription.created", resourceType: "subscription", resourceId: org.id, metadata: { toPlan: "free", status: "active" } });
-
-    return org.id;
-  });
+    return orgId;
+  } catch (error) {
+    console.error("organization.create.transaction", {
+      requestId,
+      stage,
+      transactionOutcome: stage === "transaction_commit" ? "unknown" : "rolled_back",
+      ...safeErrorDetails(error),
+    });
+    throw error;
+  }
 }

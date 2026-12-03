@@ -1,6 +1,7 @@
 ﻿import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import postgres from "postgres";
 import { db, client } from "@/db";
 import { withOrg } from "@/db/rls";
 import { users, organizations, auditLogs } from "@/db/schema";
@@ -16,6 +17,7 @@ import {
 } from "@/lib/services/members";
 import { deleteProject } from "@/lib/services/projects";
 import { listAuditLogs } from "@/lib/services/audit";
+import { safeErrorDetails } from "@/lib/server-diagnostics";
 import { applySubscriptionState } from "@/lib/billing";
 import { ForbiddenError } from "@/lib/rbac";
 import type { AppContext } from "@/lib/context";
@@ -112,6 +114,52 @@ test("owners and admins can view activity, members cannot", async () => {
   await removeMember(owner, bobId);
   const afterRemoval = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
   assert.ok(afterRemoval.some((log) => log.action === "member.removed" && log.resourceId === bobId));
+});
+
+test("organization creation rolls back if the owner membership insert fails", async () => {
+  const before = await db.select({ count: sql<number>`count(*)::int` }).from(organizations);
+  await assert.rejects(
+    () => createOrganization("00000000-0000-0000-0000-000000000000", "Membership rollback test"),
+    (error) => safeErrorDetails(error).databaseCode === "23503",
+  );
+  const after = await db.select({ count: sql<number>`count(*)::int` }).from(organizations);
+  assert.equal(after[0].count, before[0].count, "the organization insert must roll back with the failed membership");
+});
+
+test("organization creation rolls back if the audit insert fails", async () => {
+  const adminUrl = new URL(process.env.ADMIN_DATABASE_URL ?? "postgres://localhost:5432/postgres");
+  adminUrl.pathname = `/${process.env.DB_NAME ?? "saas_starter"}`;
+  const admin = postgres(adminUrl.toString(), { max: 1 });
+  const orgName = "Audit rollback test";
+  try {
+    await admin.unsafe(`
+      CREATE OR REPLACE FUNCTION fail_audit_insert_for_signup_test() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.action = 'organization.created' AND NEW.metadata->>'name' = '${orgName}' THEN
+          RAISE EXCEPTION 'forced audit insert failure' USING ERRCODE = '23514';
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER fail_audit_insert_for_signup_test BEFORE INSERT ON audit_logs
+        FOR EACH ROW EXECUTE FUNCTION fail_audit_insert_for_signup_test();
+    `).simple();
+
+    const before = await db.select({ count: sql<number>`count(*)::int` }).from(organizations);
+    const previousError = console.error;
+    console.error = () => {};
+    try {
+      await assert.rejects(() => createOrganization(ownerId, orgName, "audit-rollback-test"));
+    } finally {
+      console.error = previousError;
+    }
+    const after = await db.select({ count: sql<number>`count(*)::int` }).from(organizations);
+    assert.equal(after[0].count, before[0].count, "organization, membership, and subscription must roll back");
+    const [auditCount] = await admin`SELECT count(*)::int AS count FROM audit_logs WHERE metadata->>'name' = ${orgName}`;
+    assert.equal(auditCount.count, 0, "the failed audit insert must not persist");
+  } finally {
+    await admin.unsafe("DROP TRIGGER IF EXISTS fail_audit_insert_for_signup_test ON audit_logs; DROP FUNCTION IF EXISTS fail_audit_insert_for_signup_test()").simple();
+    await admin.end();
+  }
 });
 
 test("upgrading the plan lifts the project limit", async () => {
