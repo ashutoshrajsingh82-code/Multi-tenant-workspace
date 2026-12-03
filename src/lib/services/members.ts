@@ -15,6 +15,7 @@ import { assertCan, type Role } from "../rbac";
 import { planFor, withinLimit } from "../plans";
 import { PlanLimitError } from "./projects";
 import type { AppContext } from "../context";
+import { createAuditLog } from "./audit";
 
 const APP_URL = process.env.APP_URL ?? "http://localhost:3000";
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -171,6 +172,8 @@ export async function inviteMember(
       })
       .returning();
 
+    await createAuditLog(tx, { organizationId: ctx.org.id, actorUserId: ctx.user.id, action: "member.invited", resourceType: "invitation", resourceId: row.id, metadata: { email: normalized, role } });
+
     return row;
   });
 
@@ -283,6 +286,8 @@ export async function acceptInvite(
       );
     }
 
+    await createAuditLog(tx, { organizationId: orgId, actorUserId: userId, action: "invitation.accepted", resourceType: "membership", resourceId: membership.id, metadata: { role: invite.role } });
+
     return orgId;
   });
 }
@@ -363,6 +368,7 @@ export async function removeMember(
   }
 
   await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.current_org', ${ctx.org.id}, true)`);
     // Serialize membership-management operations for this organization.
     await tx.execute(
       sql`SELECT id FROM organizations WHERE id = ${ctx.org.id} FOR UPDATE`,
@@ -382,6 +388,7 @@ export async function removeMember(
     if (!target) {
       throw new Error("Member not found");
     }
+    const [targetUser] = await tx.select({ name: users.name, email: users.email }).from(users).where(eq(users.id, userId)).limit(1);
 
     if (target.role === "owner") {
       const [{ count }] = await tx
@@ -407,6 +414,7 @@ export async function removeMember(
           eq(memberships.userId, userId),
         ),
       );
+    await createAuditLog(tx, { organizationId: ctx.org.id, actorUserId: ctx.user.id, action: "member.removed", resourceType: "membership", resourceId: userId, metadata: { memberName: targetUser?.name, email: targetUser?.email, previousRole: target.role } });
   });
 }
 
@@ -422,6 +430,7 @@ export async function changeRole(
   if (!isRole(role)) throw new Error("Invalid member role");
 
   await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.current_org', ${ctx.org.id}, true)`);
     await tx.execute(
       sql`SELECT id FROM organizations WHERE id = ${ctx.org.id} FOR UPDATE`,
     );
@@ -440,6 +449,7 @@ export async function changeRole(
     if (!target) {
       throw new Error("Member not found");
     }
+    const [targetUser] = await tx.select({ name: users.name, email: users.email }).from(users).where(eq(users.id, userId)).limit(1);
 
     // Do not silently permit an owner to demote themselves.
     if (userId === ctx.user.id && role !== "owner") {
@@ -471,6 +481,7 @@ export async function changeRole(
           eq(memberships.userId, userId),
         ),
       );
+    await createAuditLog(tx, { organizationId: ctx.org.id, actorUserId: ctx.user.id, action: "member.role_changed", resourceType: "membership", resourceId: userId, metadata: { memberName: targetUser?.name ?? targetUser?.email, previousRole: target.role, role } });
   });
 }
 
@@ -520,6 +531,9 @@ export async function createOrganization(
       plan: "free",
       status: "active",
     });
+
+    await createAuditLog(tx, { organizationId: org.id, actorUserId: userId, action: "organization.created", resourceType: "organization", resourceId: org.id, metadata: { name: trimmed } });
+    await createAuditLog(tx, { organizationId: org.id, actorUserId: userId, action: "subscription.created", resourceType: "subscription", resourceId: org.id, metadata: { toPlan: "free", status: "active" } });
 
     return org.id;
   });

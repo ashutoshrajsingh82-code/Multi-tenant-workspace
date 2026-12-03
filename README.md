@@ -52,6 +52,7 @@ For the mapping from the screenshot requirements to this codebase, security inva
 - **Billing** — Free / Pro / Enterprise plans, Stripe Checkout, the billing portal, and
   plan-gated limits on projects and seats.
 - **Projects** — a simple tenant-scoped resource that demonstrates isolation and limits.
+- **Organization activity** — immutable, tenant-isolated audit events for organization creation, invitations, membership changes, project creation/deletion, and subscription changes. Owners and admins can filter and page through the dashboard.
 
 ## Runs with zero setup: stub billing mode
 
@@ -90,6 +91,16 @@ The **control plane** answers "who are you and which orgs may you enter" and is 
 across orgs (the org switcher needs every org you belong to), so it's guarded by app code.
 The **data plane** is only ever queried *inside* a chosen org context, so it's guarded by
 RLS. `src/db/migrate.sql` is the source of truth for both the schema and the policies.
+
+## Audit logging
+
+`audit_logs` is an append-only RLS-protected table. It records the organization, optional actor, stable action name, resource, safe JSON metadata, and timestamp. The migration indexes organization/time, action, and resource; a database trigger blocks ordinary updates and deletes, and the application role has no update/delete grants. Organization context is set with the existing `withOrg` transaction helper. Audit writes for supported mutations share the transaction with the underlying operation, so failures do not leave success events behind. Stripe event IDs are already deduplicated transactionally, and the audit write is in that same transaction.
+
+`/dashboard/activity` is available to owners and admins. It uses server-side filtering (action, resource type, actor, date range, resource identifier/name search) and descending cursor pagination; the server limits each page to 25 entries. The service derives tenant scope from the authorized server context and RLS applies the database boundary. Metadata removes keys that look like passwords, tokens, secrets, cookies, credentials, API keys, authorization data, or payment methods.
+
+Implemented event actions: `organization.created`, `member.invited`, `invitation.accepted`, `member.removed`, `member.role_changed`, `project.created`, `project.deleted`, `subscription.created`, `subscription.upgraded`, `subscription.downgraded`, `subscription.cancelled`, and `subscription.status_changed`. Organization settings updates, invitation revocation, project editing, invoice/payment events, and organization deletion have no corresponding operation in this starter and therefore emit no event. Add the event alongside the operation if those features are introduced.
+
+Apply the idempotent database migration with `npm run migrate`; it creates the table, indexes, immutable trigger, app-role grants, and RLS policy. Run the real PostgreSQL security and workflow suite with `npm test` after configuring the app-user `DATABASE_URL` and admin migration URL. Audit integration tests are included in the existing isolation/flow tests.
 
 ## The hardest decisions
 

@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
 import { db, client } from "@/db";
-import { users, organizations } from "@/db/schema";
+import { withOrg } from "@/db/rls";
+import { users, organizations, auditLogs } from "@/db/schema";
 import { hashPassword } from "@/lib/auth";
 import { createProject, PlanLimitError } from "@/lib/services/projects";
 import {
@@ -10,7 +11,11 @@ import {
   inviteMember,
   acceptInvite,
   listMembers,
+  changeRole,
+  removeMember,
 } from "@/lib/services/members";
+import { deleteProject } from "@/lib/services/projects";
+import { listAuditLogs } from "@/lib/services/audit";
 import { applySubscriptionState } from "@/lib/billing";
 import { ForbiddenError } from "@/lib/rbac";
 import type { AppContext } from "@/lib/context";
@@ -52,6 +57,8 @@ test("free plan enforces the project limit", async () => {
   await createProject(ctx, "P2");
   await createProject(ctx, "P3");
   await assert.rejects(() => createProject(ctx, "P4"), PlanLimitError);
+  const logs = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
+  assert.equal(logs.filter((log) => log.action === "project.created").length, 3);
 });
 
 test("free plan enforces the member seat limit (members + pending invites)", async () => {
@@ -59,6 +66,8 @@ test("free plan enforces the member seat limit (members + pending invites)", asy
   const { url } = await inviteMember(ctx, "bob@acme.co", "member"); // seats: 1 + 1 pending = 2
   assert.match(url, /\/invite\//);
   await assert.rejects(() => inviteMember(ctx, "carol@acme.co", "member"), PlanLimitError);
+  const logs = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
+  assert.equal(logs.filter((log) => log.action === "member.invited").length, 1, "failed invitation must not be audited");
 });
 
 test("a member cannot invite (RBAC)", async () => {
@@ -79,13 +88,39 @@ test("accepting an invite adds a membership", async () => {
   await acceptInvite(bobId, invite.token);
   const members = await listMembers(upgraded);
   assert.ok(members.some((m) => m.userId === bobId && m.role === "member"));
+  const logs = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
+  assert.ok(logs.some((log) => log.action === "invitation.accepted" && log.actorUserId === bobId));
+  assert.ok(logs.some((log) => log.action === "subscription.upgraded" && log.actorUserId === null));
+});
+
+test("owners and admins can view activity, members cannot", async () => {
+  const owner = await ctxFor(ownerId, "owner");
+  const ownerPage = await listAuditLogs(owner, {});
+  assert.ok(ownerPage.rows.length > 0);
+  assert.ok(ownerPage.rows.every(({ log }) => log.orgId === orgId));
+  assert.ok(ownerPage.rows.some(({ log }) => log.action === "organization.created"));
+  assert.ok(ownerPage.rows.some(({ log }) => log.action === "subscription.created"));
+  await changeRole(owner, bobId, "admin");
+  const admin = await ctxFor(bobId, "admin");
+  const adminPage = await listAuditLogs(admin, {});
+  assert.ok(adminPage.rows.length > 0);
+  assert.ok(adminPage.rows.every(({ log }) => log.orgId === orgId));
+  await assert.rejects(() => listAuditLogs({ ...owner, role: "member" }, {}), ForbiddenError);
+
+  const logs = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
+  assert.ok(logs.some((log) => log.action === "member.role_changed" && log.resourceId === bobId));
+  await removeMember(owner, bobId);
+  const afterRemoval = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
+  assert.ok(afterRemoval.some((log) => log.action === "member.removed" && log.resourceId === bobId));
 });
 
 test("upgrading the plan lifts the project limit", async () => {
   const ctx = await ctxFor(ownerId, "owner"); // now pro: max 50
   await createProject(ctx, "P4");
   await createProject(ctx, "P5");
-  // no throw â€” the earlier free-plan limit no longer applies
+  await deleteProject(ctx, (await withOrg(orgId, (tx) => tx.select().from(auditLogs))).find((log) => log.action === "project.created" && log.metadata.name === "P5")!.resourceId!);
+  const logs = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
+  assert.ok(logs.some((log) => log.action === "project.deleted" && log.metadata.name === "P5"));
 });
 
 

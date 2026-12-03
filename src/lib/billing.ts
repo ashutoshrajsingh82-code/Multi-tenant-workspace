@@ -5,6 +5,7 @@ import { organizations, subscriptions, type Subscription } from "@/db/schema";
 import { PLANS, type PlanId } from "./plans";
 import { stripe, stripeLive, priceIdFor } from "./stripe";
 import type { AppContext } from "./context";
+import { createAuditLog } from "./services/audit";
 
 const APP_URL = process.env.APP_URL ?? "http://localhost:3000";
 
@@ -29,6 +30,7 @@ export async function upsertSubscription(
   orgId: string,
   s: SubscriptionState,
 ): Promise<void> {
+  const [previous] = await tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)).limit(1);
   const values = {
     orgId,
     plan: s.plan,
@@ -52,7 +54,16 @@ export async function upsertSubscription(
     .update(organizations)
     .set({ plan: effectivePlan })
     .where(eq(organizations.id, orgId));
+
+  let action: string | null = null;
+  if (s.status === "canceled" || s.status === "cancelled") action = "subscription.cancelled";
+  else if (previous && previous.plan !== s.plan) action = planRank(s.plan) > planRank(previous.plan) ? "subscription.upgraded" : "subscription.downgraded";
+  else if (!previous) action = "subscription.created";
+  else if (previous.status !== s.status) action = "subscription.status_changed";
+  if (action) await createAuditLog(tx, { organizationId: orgId, actorUserId: null, action, resourceType: "subscription", resourceId: s.stripeSubscriptionId ?? orgId, metadata: { fromPlan: previous?.plan ?? null, toPlan: s.plan, status: s.status } });
 }
+
+function planRank(plan: string): number { return plan === "enterprise" ? 2 : plan === "pro" ? 1 : 0; }
 
 export async function applySubscriptionState(
   orgId: string,

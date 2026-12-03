@@ -20,6 +20,7 @@ export const REQUIRES: Record<string, Role> = {
   "member:changeRole": "owner",
   "billing:manage": "owner",
   "org:delete": "owner",
+  "audit:view": "admin",
 };
 
 export function can(role: Role, capability: keyof typeof REQUIRES): boolean {

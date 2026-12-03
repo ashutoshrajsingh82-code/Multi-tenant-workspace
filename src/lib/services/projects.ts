@@ -4,6 +4,7 @@ import { projects, type Project } from "@/db/schema";
 import { assertCan } from "../rbac";
 import { planFor, withinLimit } from "../plans";
 import type { AppContext } from "../context";
+import { createAuditLog } from "./audit";
 
 export async function listProjects(ctx: AppContext): Promise<Project[]> {
   return withOrg(ctx.org.id, (tx) =>
@@ -39,15 +40,17 @@ export async function createProject(ctx: AppContext, name: string): Promise<Proj
       .insert(projects)
       .values({ orgId: ctx.org.id, name: trimmed, createdBy: ctx.user.id })
       .returning();
+    await createAuditLog(tx, { organizationId: ctx.org.id, actorUserId: ctx.user.id, action: "project.created", resourceType: "project", resourceId: row.id, metadata: { name: row.name } });
     return row;
   });
 }
 
 export async function deleteProject(ctx: AppContext, projectId: string): Promise<void> {
   assertCan(ctx.role, "project:delete");
-  await withOrg(ctx.org.id, (tx) =>
-    // RLS guarantees this can only ever match a project in ctx.org, so a forged
-    // projectId from another tenant simply deletes nothing.
-    tx.delete(projects).where(eq(projects.id, projectId)),
-  );
+  await withOrg(ctx.org.id, async (tx) => {
+    const [project] = await tx.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+    if (!project) return;
+    await tx.delete(projects).where(eq(projects.id, projectId));
+    await createAuditLog(tx, { organizationId: ctx.org.id, actorUserId: ctx.user.id, action: "project.deleted", resourceType: "project", resourceId: project.id, metadata: { name: project.name } });
+  });
 }

@@ -82,6 +82,34 @@ CREATE TABLE IF NOT EXISTS projects (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  actor_user_id uuid REFERENCES users(id) ON DELETE RESTRICT,
+  action text NOT NULL CHECK (action ~ '^[a-z]+([._][a-z]+)*$'),
+  resource_type text NOT NULL,
+  resource_id text,
+  metadata jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(metadata) = 'object'),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS audit_logs_org_created_idx ON audit_logs(organization_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS audit_logs_org_action_idx ON audit_logs(organization_id, action);
+CREATE INDEX IF NOT EXISTS audit_logs_org_resource_idx ON audit_logs(organization_id, resource_type);
+
+CREATE OR REPLACE FUNCTION reject_audit_log_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  -- Permit referential cleanup when the parent organization itself is removed;
+  -- ordinary application UPDATE/DELETE statements hit this trigger directly.
+  IF pg_trigger_depth() > 1 THEN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+  END IF;
+  RAISE EXCEPTION 'audit logs are immutable' USING ERRCODE = '55000';
+END $$;
+DROP TRIGGER IF EXISTS audit_logs_immutable ON audit_logs;
+CREATE TRIGGER audit_logs_immutable BEFORE UPDATE OR DELETE ON audit_logs
+  FOR EACH ROW EXECUTE FUNCTION reject_audit_log_mutation();
+
 CREATE TABLE IF NOT EXISTS processed_webhook_events (
   id           text PRIMARY KEY,
   type         text NOT NULL,
@@ -101,7 +129,8 @@ CREATE INDEX IF NOT EXISTS memberships_user_idx ON memberships(user_id);
 -- CONTROL PLANE (no RLS): users, sessions, organizations, memberships. These
 -- answer "who are you and which orgs may you enter" and are queried across orgs
 -- (e.g. the org switcher lists every org you belong to), so app code enforces
--- access. DATA PLANE (RLS below): projects, invitations, subscriptions — only
+-- access. DATA PLANE (RLS below): projects, invitations, subscriptions, audit
+-- logs — only
 -- ever queried inside a chosen org context.
 --
 -- The app sets `app.current_org` once per request (SET LOCAL, inside a tx).
@@ -118,7 +147,8 @@ BEGIN
     SELECT * FROM (VALUES
       ('invitations',   'org_id'),
       ('subscriptions', 'org_id'),
-      ('projects',      'org_id')
+      ('projects',      'org_id'),
+      ('audit_logs',    'organization_id')
     ) AS v(tbl, col)
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
@@ -149,5 +179,6 @@ END $$;
 
 GRANT USAGE ON SCHEMA public TO app_user;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
+REVOKE UPDATE, DELETE ON audit_logs FROM app_user;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_user;

@@ -27,6 +27,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
           <NavLink href="/dashboard">Projects</NavLink>
           <NavLink href="/dashboard/members">Members</NavLink>
           <NavLink href="/dashboard/billing">Billing</NavLink>
+          {(ctx.role === "owner" || ctx.role === "admin") && <NavLink href="/dashboard/activity">Activity</NavLink>}
         </nav>
 
         <div className="sm:mt-auto flex items-center gap-2">

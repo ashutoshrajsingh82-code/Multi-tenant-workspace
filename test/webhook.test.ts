@@ -6,6 +6,7 @@ import { withOrg } from "@/db/rls";
 import {
   organizations,
   subscriptions,
+  auditLogs,
   webhookApplyCounts,
   processedWebhookEvents,
 } from "@/db/schema";
@@ -46,6 +47,9 @@ test("first delivery applies the subscription change", async () => {
 
   const [org] = await db.select().from(organizations).where(eq(organizations.id, orgId));
   assert.equal(org.plan, "pro", "org plan cache should be updated");
+
+  const logs = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
+  assert.equal(logs.filter((log) => log.action === "subscription.created").length, 1);
 });
 
 test("redelivery of the same event id is skipped (idempotent)", async () => {
@@ -69,4 +73,7 @@ test("redelivery of the same event id is skipped (idempotent)", async () => {
     tx.select().from(subscriptions).where(eq(subscriptions.orgId, orgId)),
   );
   assert.equal(sub[0].plan, "pro");
+
+  const logs = await withOrg(orgId, (tx) => tx.select().from(auditLogs));
+  assert.equal(logs.filter((log) => log.action === "subscription.created").length, 1, "duplicate delivery must not add another audit event");
 });

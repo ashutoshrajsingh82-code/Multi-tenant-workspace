@@ -6,6 +6,8 @@ import {
   boolean,
   integer,
   unique,
+  jsonb,
+  index,
 } from "drizzle-orm/pg-core";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -110,6 +112,23 @@ export const projects = pgTable("projects", {
   createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+// Append-only tenant activity. The database trigger in migrate.sql rejects
+// UPDATE/DELETE even if an application path is accidentally added later.
+export const auditLogs = pgTable("audit_logs", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  orgId: uuid("organization_id").notNull().references(() => organizations.id, { onDelete: "cascade" }),
+  actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "restrict" }),
+  action: text("action").notNull(),
+  resourceType: text("resource_type").notNull(),
+  resourceId: text("resource_id"),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("audit_logs_org_created_idx").on(t.orgId, t.createdAt, t.id),
+  index("audit_logs_org_action_idx").on(t.orgId, t.action),
+  index("audit_logs_org_resource_idx").on(t.orgId, t.resourceType),
+]);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Stripe webhook idempotency. Stripe delivers each event AT LEAST once and
